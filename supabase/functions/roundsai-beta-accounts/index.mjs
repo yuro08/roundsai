@@ -30,10 +30,18 @@ export async function handleBeta(request,env,fetcher=fetch){
  if(x.action==='create'){
  if(!isAdmin(user)||user.app_metadata?.beta_password_change_required)return reply({error:'Owner access required'},403);
  const email=typeof x.email==='string'?x.email.trim().toLowerCase():'';if(email.length>254||! /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return reply({error:'Enter a valid tester email.'},400);
- const password='Ra!'+Array.from(crypto.getRandomValues(new Uint8Array(24)),n=>n.toString(16).padStart(2,'0')).join('');
- const r=await fetcher(base+'/auth/v1/admin/users',{method:'POST',headers:adminHeaders,body:JSON.stringify({email,password,email_confirm:true,app_metadata:{roundsai_beta:true,beta_password_change_required:true,beta_created_by:user.id},user_metadata:{}}),signal:AbortSignal.timeout(20000)});
- if(!r.ok){const d=await r.json();return reply({error:/already|registered|exists/i.test(d.msg||d.message||'')?'That email already has an account. Its password and data were not changed.':'Could not create this beta account. Check the email and retry.'},r.status===422?409:400)}
- const d=await r.json();return reply({created:true,user:{id:d.id||d.user?.id,email},temporaryPassword:password,requiresPasswordChange:true});
+ const alphabet='23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+ let password=Array.from(crypto.getRandomValues(new Uint8Array(6)),n=>alphabet[n%alphabet.length]).join('');
+ const createUser=password=>fetcher(base+'/auth/v1/admin/users',{method:'POST',headers:adminHeaders,body:JSON.stringify({email,password,email_confirm:true,app_metadata:{roundsai_beta:true,beta_password_change_required:true,beta_created_by:user.id},user_metadata:{}}),signal:AbortSignal.timeout(20000)});
+ let r=await createUser(password);
+ let d=await r.json();
+ if(!r.ok&&(d.code??d.error_code)==='weak_password'){
+   password='Ra!'+Array.from(crypto.getRandomValues(new Uint8Array(24)),n=>n.toString(16).padStart(2,'0')).join('');
+   r=await createUser(password);
+   d=await r.json();
+ }
+ if(!r.ok){return reply({error:/already|registered|exists/i.test(d.msg||d.message||'')?'That email already has an account. Its password and data were not changed.':'Could not create this beta account. Check the email and retry.'},r.status===422?409:400)}
+ return reply({created:true,user:{id:d.id||d.user?.id,email},temporaryPassword:password,requiresPasswordChange:true});
  }
  if(x.action==='password'){
  if(typeof x.password!=='string'||x.password.length<8||x.password.length>128)return reply({error:'Choose a password with 8–128 characters.'},400);
