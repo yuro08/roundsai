@@ -2,6 +2,18 @@ const OWNER_ID='ff0c5409-e6a2-489b-bbfd-ea2b99a9e35a';
 const isOwner=u=>u.id===OWNER_ID&&u.email?.toLowerCase()==='ludwingr@yahoo.com';
 const isAdmin=u=>isOwner(u)||u.app_metadata?.roundsai_admin===true;
 const reply=(d,s=200)=>Response.json(d,{status:s,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+async function issueTemporaryPassword(writePassword){
+ const alphabet='23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+ let password=Array.from(crypto.getRandomValues(new Uint8Array(6)),n=>alphabet[n%alphabet.length]).join('');
+ let r=await writePassword(password);
+ let d=await r.json();
+ if(!r.ok&&(d.code??d.error_code)==='weak_password'){
+   password='Ra!'+Array.from(crypto.getRandomValues(new Uint8Array(24)),n=>n.toString(16).padStart(2,'0')).join('');
+   r=await writePassword(password);
+   d=await r.json();
+ }
+ return {r,d,password};
+}
 export async function handleBeta(request,env,fetcher=fetch){
  if(request.method!=='POST')return reply({error:'Method not allowed'},405);
  const auth=request.headers.get('authorization');if(!auth?.startsWith('Bearer '))return reply({error:'Sign in required'},401);
@@ -30,18 +42,23 @@ export async function handleBeta(request,env,fetcher=fetch){
  if(x.action==='create'){
  if(!isAdmin(user)||user.app_metadata?.beta_password_change_required)return reply({error:'Owner access required'},403);
  const email=typeof x.email==='string'?x.email.trim().toLowerCase():'';if(email.length>254||! /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return reply({error:'Enter a valid tester email.'},400);
- const alphabet='23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
- let password=Array.from(crypto.getRandomValues(new Uint8Array(6)),n=>alphabet[n%alphabet.length]).join('');
  const createUser=password=>fetcher(base+'/auth/v1/admin/users',{method:'POST',headers:adminHeaders,body:JSON.stringify({email,password,email_confirm:true,app_metadata:{roundsai_beta:true,beta_password_change_required:true,beta_created_by:user.id},user_metadata:{}}),signal:AbortSignal.timeout(20000)});
- let r=await createUser(password);
- let d=await r.json();
- if(!r.ok&&(d.code??d.error_code)==='weak_password'){
-   password='Ra!'+Array.from(crypto.getRandomValues(new Uint8Array(24)),n=>n.toString(16).padStart(2,'0')).join('');
-   r=await createUser(password);
-   d=await r.json();
- }
+ const {r,d,password}=await issueTemporaryPassword(createUser);
  if(!r.ok){return reply({error:/already|registered|exists/i.test(d.msg||d.message||'')?'That email already has an account. Its password and data were not changed.':'Could not create this beta account. Check the email and retry.'},r.status===422?409:400)}
  return reply({created:true,user:{id:d.id||d.user?.id,email},temporaryPassword:password,requiresPasswordChange:true});
+ }
+ if(x.action==='reissue'){
+ const email=typeof x.email==='string'?x.email.trim().toLowerCase():'';
+ if(!isAdmin(user)||user.app_metadata?.beta_password_change_required)return reply({error:'Admin access required'},403);
+ if(typeof x.userId!=='string'||! /^[a-f0-9-]{36}$/.test(x.userId)||!email)return reply({error:'Invalid beta account'},400);
+ const url=base+'/auth/v1/admin/users/'+x.userId;
+ const lookup=await fetcher(url,{headers:adminHeaders,signal:AbortSignal.timeout(10000)});
+ if(!lookup.ok)return reply({error:'Account not found'},404);
+ const target=await lookup.json();
+ if(target.email?.toLowerCase()!==email||isAdmin(target)||target.id===user.id||target.last_sign_in_at||target.app_metadata?.roundsai_beta!==true||target.app_metadata?.beta_password_change_required!==true)return reply({error:'Reissue is available for beta users who have yet to sign in.'},409);
+ const {r,password}=await issueTemporaryPassword(password=>fetcher(url,{method:'PUT',headers:adminHeaders,body:JSON.stringify({password}),signal:AbortSignal.timeout(20000)}));
+ if(!r.ok)return reply({error:'Could not reissue the temporary password.'},502);
+ return reply({reissued:true,user:{id:target.id,email},temporaryPassword:password,requiresPasswordChange:true});
  }
  if(x.action==='password'){
  if(typeof x.password!=='string'||x.password.length<8||x.password.length>128)return reply({error:'Choose a password with 8–128 characters.'},400);
