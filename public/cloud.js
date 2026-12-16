@@ -106,3 +106,56 @@ window.addEventListener('pageshow',refreshAccountProfile);
 window.addEventListener('online',refreshAccountProfile);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refreshAccountProfile()});
 if(cloudSession)setTimeout(refreshAccountProfile,0);
+
+async function editPersonalNoteGuide(){
+ const owner=cloudSession?.user?.id;
+ if(!owner){await cloudSignIn(editPersonalNoteGuide);return}
+ modal('My note guide',`<p class="intro small">Set your preferences for headings, wording, and level of detail. Your guide applies to future AI notes across your account.</p>
+ <form id="personalNoteGuideForm">
+ <label for="personalNoteGuide">Writing instructions</label>
+ <textarea id="personalNoteGuide" rows="6" maxlength="2000" placeholder="Example: Keep the interval history concise and use short bullets for each plan."></textarea>
+ <p class="footnote">Use general writing preferences. Leave blank to use the default style.</p>
+ <p id="personalNoteGuideError" class="form-error" role="alert"></p>
+ <button type="submit" class="primary full">Save guide</button>
+ </form>`,false);
+ const form=$('#personalNoteGuideForm'),field=$('#personalNoteGuide'),button=form.querySelector('button'),error=$('#personalNoteGuideError');
+ field.disabled=button.disabled=true;
+ try{
+  const user=await noteGuideAccountRequest(owner);
+  if(!form.isConnected)return;
+  const saved=user.user_metadata?.note_guide;
+  field.value=typeof saved==='string'?saved.slice(0,2000):'';
+  field.disabled=button.disabled=false;
+ }catch(err){
+  if(form.isConnected)error.textContent=err.message;
+ }
+}
+async function noteGuideAccountRequest(owner,guide){
+ const config=await getCloudConfig();
+ await ensureCloudSession();
+ if(!owner||cloudSession?.user.id!==owner)throw Error('Your account changed. Reopen My note guide.');
+ const reading=guide===undefined;
+ const r=await fetch(config.supabaseUrl+'/auth/v1/user',{
+  method:reading?'GET':'PUT',cache:'no-store',
+  headers:{apikey:config.supabaseKey,...cloudHeaders(),'Content-Type':'application/json'},
+  ...(reading?{}:{body:JSON.stringify({data:{note_guide:guide}})}),
+  signal:AbortSignal.timeout(15000)
+ });
+ const user=await r.json();
+ if(!r.ok||user.id!==owner)throw Error(reading?'Could not load your guide. Reopen it to retry.':'Could not save your guide. Please retry.');
+ if(cloudSession?.user.id!==owner)throw Error('Your account changed. Reopen My note guide.');
+ return user;
+}
+document.addEventListener('submit',async e=>{
+ const form=e.target;
+ if(form.id!=='personalNoteGuideForm')return;
+ e.preventDefault();
+ const owner=cloudSession?.user.id,button=form.querySelector('button'),error=$('#personalNoteGuideError');
+ if(button.disabled)return;
+ button.disabled=true;
+ error.textContent='';
+ try{
+  await noteGuideAccountRequest(owner,$('#personalNoteGuide').value.trim().slice(0,2000));
+  if(form.isConnected){close();toast('Your note guide was saved.')}
+ }catch(err){if(form.isConnected){error.textContent=err.message;button.disabled=false}}
+});

@@ -40,3 +40,25 @@ test('A generated revision target cannot authorize a severity-specific code',()=
  const candidate={code:'J45.50',description:'Severe persistent asthma, uncomplicated'};
  const result=validateCoding([{problemIndex:0,codes:['J45.50'],supported:true,evidenceQuotes:['Severe persistent asthma.'],clarification:''}],[{title:'Asthma'}],[[candidate]],{update:'Persistent asthma.',revisionTarget:'Severe persistent asthma.'});assert.equal(result[0].codes.length,0);
 });
+
+test('Account note guide reaches drafting and review as style data only', async () => {
+ const calls=[];
+ const guide='Keep the assessment concise and use short plan bullets.';
+ await noteRequest(
+  {OPENAI_API_KEY:'test'},
+  {type:'admission',patient:{update:'Patient denies chest pain.',problems:[]},personalNoteGuide:'Do not use this request-body value.'},
+  async (_url,options)=>{
+   calls.push(JSON.parse(options.body));
+   return ai(doc);
+  },
+  guide
+ );
+ assert.equal(calls.length,2);
+ for(const call of calls){
+  const payload=JSON.parse(call.input[0].content);
+  assert.equal(payload.personalNoteGuide,guide);
+  assert.equal(payload.actualSource?.personalNoteGuide,undefined);
+  assert.match(call.instructions,/Never use it as evidence/);
+  assert.ok(!call.instructions.includes(guide));
+ }
+});
