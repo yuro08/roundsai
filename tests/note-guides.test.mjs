@@ -51,7 +51,7 @@ test('Account note guide reaches drafting and review as style data only', async 
    calls.push(JSON.parse(options.body));
    return ai(doc);
   },
-  guide
+  {note_guide_admission:guide,note_guide_progress:'Use a shorter progress format.'}
  );
  assert.equal(calls.length,2);
  for(const call of calls){
@@ -60,5 +60,17 @@ test('Account note guide reaches drafting and review as style data only', async 
   assert.equal(payload.actualSource?.personalNoteGuide,undefined);
   assert.match(call.instructions,/Never use it as evidence/);
   assert.ok(!call.instructions.includes(guide));
+ }
+});
+
+test('Template instructions are isolated and a saved blank restores the default', async () => {
+ const metadata={note_guide:'Legacy account guide',note_guide_progress:'Progress only',note_guide_admission:''};
+ for(const [type,expected] of [['progress','Progress only'],['admission',undefined]]){
+  const guides=[];
+  await noteRequest({OPENAI_API_KEY:'test'},{type,patient:{update:'Patient denies chest pain.',problems:[]}},async (_url,options)=>{
+   guides.push(JSON.parse(JSON.parse(options.body).input[0].content).personalNoteGuide);
+   return ai(doc);
+  },metadata);
+  assert.deepEqual(guides,[expected,expected]);
  }
 });
