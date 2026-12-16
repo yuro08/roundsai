@@ -12,6 +12,8 @@ const DEFAULTS = {
  progress: {name:'Daily progress note',instructions:'Produce a complete progress note with Subjective, Objective, and Assessment and Plan. Develop the subjective from documented symptoms, interval events and patient concerns. Organize objective findings by source. In Assessment and Plan, list each documented problem separately with its assessment and bullet points for the documented plan beneath it. Preserve all relevant chart details without adding new recommendations.'},
  consult: {name:'Consultation note',instructions:'State the documented reason for consultation in the HPI. Organize the supplied history, pertinent findings and problem-based assessment and plan. Place each problem separately with its assessment and plan bullets underneath. Include relevant documented chronology and avoid unsupported statements.'}
 };
+const residentNoteTypes=['progress','admission','icu','consult'];
+const customNoteId=/^custom-[0-9a-f]{32}$/;
 const reply=(body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
 function defaultProfile(type){return {type,name:DEFAULTS[type].name,draft:NOTE_GUIDES[type]||DEFAULTS[type].instructions,example:'',versions:[],activeVersion:null,settings:{detail:'balanced',emphasis:'',avoid:'',sections:''}}; }
 export function validateProfile(x){return x&&typeof x.instructions==='string'&&x.instructions.trim().length>=20&&x.instructions.length<=24000&&typeof(x.example??'')==='string'&&(x.example??'').length<=12000;}
@@ -37,21 +39,31 @@ if(u.pathname.startsWith('/api/')){
  if(u.pathname==='/api/live-settings'&&request.method==='GET')return reply(await liveBridge(env,email,'settings'));
  if(u.pathname==='/api/release'&&request.method==='POST'){const d=await liveBridge(env,email,'rollback',{workflow:input.workflow,releaseId:input.releaseId,expected:input.expected});await audit(env.DB,email,'release.rollback',input.workflow);return reply(d);}
  if(u.pathname==='/api/activity'&&request.method==='GET'){const r=await env.DB.prepare("SELECT payload FROM admin_documents WHERE id LIKE 'event:%' ORDER BY updated_at DESC LIMIT 200").all();return reply({connected:false,events:r.results.map(x=>JSON.parse(x.payload))});}
- if(u.pathname==='/api/profiles'&&request.method==='GET'){const profiles=[];for(const type of Object.keys(DEFAULTS))profiles.push(await read(env.DB,'profile:'+type)||{...defaultProfile(type),revision:0});return reply({profiles,guardrails:GUARDRAILS});}
+ if(u.pathname==='/api/profiles'&&request.method==='GET'){const profiles=[];for(const type of Object.keys(DEFAULTS))profiles.push(await read(env.DB,'profile:'+type)||{...defaultProfile(type),revision:0});const custom=await env.DB.prepare("SELECT payload,revision FROM admin_documents WHERE id LIKE 'profile:custom-%' ORDER BY updated_at DESC").all();profiles.push(...custom.results.map(row=>({...JSON.parse(row.payload),revision:row.revision})));return reply({profiles,guardrails:GUARDRAILS});}
  if(u.pathname==='/api/profile'&&request.method==='POST'){
- if(!DEFAULTS[input.type]||!Number.isInteger(input.revision))return reply({error:'Invalid note type or revision'},400);
- const id='profile:'+input.type;const current=await read(env.DB,id)||{...defaultProfile(input.type),revision:0};if(current.revision!==input.revision)return reply({error:'This profile changed in another session. Reload before saving.'},409);
+ if(input.action==='create'){
+  const name=typeof input.name==='string'?input.name.trim():'';
+  if(!name||name.length>80||!residentNoteTypes.includes(input.baseType))return reply({error:'Enter a template name and choose a base note type.'},400);
+  const type='custom-'+crypto.randomUUID().replaceAll('-','');
+  const profile={...defaultProfile(input.baseType),type,name,baseType:input.baseType};
+  if(!await write(env.DB,'profile:'+type,profile,0))return reply({error:'Could not create the template. Please retry.'},409);
+  await audit(env.DB,email,'profile.create',type);
+  return reply({profile:{...profile,revision:1}},201);
+ }
+ if(!(Object.hasOwn(DEFAULTS,input.type)||customNoteId.test(input.type))||!Number.isInteger(input.revision))return reply({error:'Invalid note type or revision'},400);
+ const id='profile:'+input.type;const current=await read(env.DB,id)||(Object.hasOwn(DEFAULTS,input.type)?{...defaultProfile(input.type),revision:0}:null);if(!current)return reply({error:'Template not found'},404);if(current.revision!==input.revision)return reply({error:'This profile changed in another session. Reload before saving.'},409);
  const {revision,...next}=current;
  if(input.action==='save'){if(!validateProfile(input)||!settingsValid(input.settings))return reply({error:'Add at least 20 characters of instructions. Instructions may contain up to 24,000 characters; examples up to 12,000.'},400);next.draft=input.instructions.trim();next.example=input.example||'';next.settings=input.settings||current.settings||{};}
  else if(input.action==='activate'){const v={id:crypto.randomUUID(),at:new Date().toISOString(),by:email,instructions:current.draft,example:current.example,settings:current.settings||{}};next.versions=[v,...current.versions].slice(0,50);next.activeVersion=v.id;}
- else if(input.action==='publish'){const version=current.versions.find(v=>v.id===current.activeVersion);if(!version)return reply({error:'Save a version before publishing.'},400);const d=await liveBridge(env,email,'publish',{workflow:input.type,expected:input.expected,config:{instructions:version.instructions,example:version.example||'',settings:version.settings||{},sourceVersion:version.id}});await audit(env.DB,email,'release.publish',input.type);return reply(d);}
+ else if(input.action==='publish'){const version=current.versions.find(v=>v.id===current.activeVersion);if(!version)return reply({error:'Save a version before publishing.'},400);const d=await liveBridge(env,email,'publish',{workflow:input.type,expected:input.expected,config:{instructions:version.instructions,example:version.example||'',settings:version.settings||{},sourceVersion:version.id,...(current.baseType?{baseType:current.baseType,name:current.name}:{})}});await audit(env.DB,email,'release.publish',input.type);return reply(d);}
  else if(input.action==='restore'){const v=current.versions.find(v=>v.id===input.version);if(!v)return reply({error:'Version not found'},404);next.draft=v.instructions;next.example=v.example;next.settings=v.settings||{};}
  else return reply({error:'Unknown action'},400);
  if(!await write(env.DB,id,next,revision))return reply({error:'Concurrent update. Reload and retry.'},409);await audit(env.DB,email,'profile.'+input.action,input.type);return reply({profile:{...next,revision:revision+1}});
  }
  if(u.pathname==='/api/preview'&&request.method==='POST'){
- if(!DEFAULTS[input.type]||!validateProfile(input)||typeof input.chart!=='string'||!input.chart.trim()||input.chart.length>15000)return reply({error:'Supply note instructions and a sample chart of up to 15,000 characters.'},400);
- if(env.ROUNDSAI_APP_URL&&(env.ROUNDSAI_ADMIN_KEY||env.ROUNDSAI_AUTHORIZATION)){const d=await modelBridge(env,email,{action:'preview',...input});await audit(env.DB,email,'ai.preview',input.type,'Source chart not retained');return reply(d);}
+ const custom=customNoteId.test(input.type)?await read(env.DB,'profile:'+input.type):null;
+ if(!(Object.hasOwn(DEFAULTS,input.type)||custom)||!validateProfile(input)||typeof input.chart!=='string'||!input.chart.trim()||input.chart.length>15000)return reply({error:'Supply note instructions and a sample chart of up to 15,000 characters.'},400);
+ if(env.ROUNDSAI_APP_URL&&(env.ROUNDSAI_ADMIN_KEY||env.ROUNDSAI_AUTHORIZATION)){const d=await modelBridge(env,email,{action:'preview',...input,type:custom?.baseType||input.type});await audit(env.DB,email,'ai.preview',input.type,'Source chart not retained');return reply(d);}
  if(!env.OPENAI_API_KEY)return reply({error:'AI preview is not connected: no AI provider key is configured for this admin site. Your instructions are saved independently. No generated note is being simulated.'},503);
  const response=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{Authorization:'Bearer '+env.OPENAI_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({model:env.OPENAI_MODEL||'gpt-4.1-mini',store:false,instructions:GUARDRAILS+'\nNOTE STYLE:\n'+input.instructions+'\nSTYLE EXAMPLE (style only; never copy facts):\n'+(input.example||''),input:input.chart,max_output_tokens:5000}),signal:AbortSignal.timeout(60000)});if(!response.ok)return reply({error:'AI preview failed. Check the provider connection and retry.'},502);const data=await response.json();if(data.status!=='completed')return reply({error:'Preview did not complete.'},502);const text=(data.output||[]).flatMap(x=>x.content||[]).filter(x=>x.type==='output_text').map(x=>x.text).join('\n');if(!text)return reply({error:'No note was returned.'},502);await audit(env.DB,email,'ai.preview',input.type,'Source chart not retained');return reply({note:text});
  }

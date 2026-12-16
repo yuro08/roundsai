@@ -107,55 +107,116 @@ window.addEventListener('online',refreshAccountProfile);
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refreshAccountProfile()});
 if(cloudSession)setTimeout(refreshAccountProfile,0);
 
-async function editPersonalNoteGuide(){
+let customNoteTemplates={owner:null,items:[],loaded:false,loading:null};
+function accountCustomNoteTemplates(){
+ return customNoteTemplates.owner===cloudSession?.user?.id?customNoteTemplates.items:[];
+}
+async function loadNoteTemplates(refresh=false){
  const owner=cloudSession?.user?.id;
- if(!owner){await cloudSignIn(editPersonalNoteGuide);return}
- modal('My note guide',`<p class="intro small">Set your preferences for headings, wording, and level of detail. Your guide applies to future AI notes across your account.</p>
+ if(!owner)return [];
+ if(customNoteTemplates.owner!==owner)customNoteTemplates={owner,items:[],loaded:false,loading:null};
+ const state=customNoteTemplates;
+ if(state.loading)return state.loading;
+ if(state.loaded&&!refresh)return state.items;
+ state.loading=(async()=>{
+  await ensureCloudSession();
+  if(cloudSession?.user?.id!==owner)return [];
+  const response=await fetch('/api/note',{cache:'no-store',headers:cloudHeaders(),signal:AbortSignal.timeout(12000)});
+  if(!response.ok)throw Error('Could not load additional note templates.');
+  const data=await response.json();
+  if(cloudSession?.user?.id!==owner)return [];
+  state.items=data.templates;
+  state.loaded=true;
+  return state.items;
+ })().finally(()=>{state.loading=null});
+ return state.loading;
+}
+async function refreshNoteTemplateSelect(){
+ const select=$('#template');
+ if(!select||!cloudSession||customNoteTemplates.loaded&&customNoteTemplates.owner===cloudSession.user.id)return;
+ try{
+  await loadNoteTemplates();
+  if(!select.isConnected)return;
+  const p=current();
+  if(!p)return;
+  select.innerHTML=Object.entries(noteTemplateLabels()).map(([id,name])=>`<option value="${esc(id)}">${esc(name)}</option>`).join('');
+  if(!Array.from(select.options).some(option=>option.value===p.template))select.add(new Option('Custom note',p.template));
+  select.value=p.template;
+  const baseType=baseNoteTemplate(p.template);
+  if(baseType!==p.template&&['admission','consult'].includes(baseType)&&!$('#hpi'))render();
+ }catch{/* Built-in templates remain usable. */}
+}
+async function editPersonalNoteGuide(initialType='progress'){
+ const owner=cloudSession?.user?.id;
+ if(!owner){await cloudSignIn(()=>editPersonalNoteGuide(initialType));return}
+ try{await loadNoteTemplates(true)}catch{/* Use any previously loaded templates. */}
+ if(cloudSession?.user?.id!==owner)return;
+ const labels=noteTemplateLabels();
+ modal('Train your AI',`<p class="intro small">Tell RoundsAI how you want each note template written. Your instructions apply to future drafts.</p>
  <form id="personalNoteGuideForm">
+ <label for="noteGuideTemplate">Note template</label>
+ <select id="noteGuideTemplate">${Object.entries(labels).map(([type,label])=>`<option value="${type}" ${type===initialType?'selected':''}>${esc(type==='admission'?'Admission H&P / HPI':label)}</option>`).join('')}</select>
  <label for="personalNoteGuide">Writing instructions</label>
- <textarea id="personalNoteGuide" rows="6" maxlength="2000" placeholder="Example: Keep the interval history concise and use short bullets for each plan."></textarea>
- <p class="footnote">Use general writing preferences. Leave blank to use the default style.</p>
- <p id="personalNoteGuideError" class="form-error" role="alert"></p>
- <button type="submit" class="primary full">Save guide</button>
+ <textarea id="personalNoteGuide" rows="7" maxlength="2000" placeholder="Example: Write the HPI chronologically and use short bullets for each plan."></textarea>
+ <p class="footnote">Use general writing preferences. Leave blank and save to restore this template’s default style.</p>
+ <p id="personalNoteGuideStatus" class="form-error" role="status" aria-live="polite"></p>
+ <button type="submit" class="primary full">Save template instructions</button>
  </form>`,false);
- const form=$('#personalNoteGuideForm'),field=$('#personalNoteGuide'),button=form.querySelector('button'),error=$('#personalNoteGuideError');
- field.disabled=button.disabled=true;
+ const form=$('#personalNoteGuideForm'),select=$('#noteGuideTemplate'),field=$('#personalNoteGuide');
+ const button=form.querySelector('button'),status=$('#personalNoteGuideStatus');
+ const drafts=new Map();
+ select.disabled=field.disabled=button.disabled=true;
+
  try{
   const user=await noteGuideAccountRequest(owner);
   if(!form.isConnected)return;
-  const saved=user.user_metadata?.note_guide;
-  field.value=typeof saved==='string'?saved.slice(0,2000):'';
-  field.disabled=button.disabled=false;
+  const metadata=user.user_metadata||{};
+  for(const type of Object.keys(labels)){
+   const guide=metadata['note_guide_'+type]??metadata.note_guide;
+   drafts.set(type,typeof guide==='string'?guide.slice(0,2000):'');
+  }
+  field.value=drafts.get(select.value);
+  select.disabled=field.disabled=button.disabled=false;
  }catch(err){
-  if(form.isConnected)error.textContent=err.message;
+  if(form.isConnected)status.textContent=err.message;
+  return;
  }
+
+ field.addEventListener('input',()=>{drafts.set(select.value,field.value);status.textContent='';});
+ select.addEventListener('change',()=>{field.value=drafts.get(select.value);status.textContent='';});
+ form.addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(button.disabled)return;
+  const type=select.value,guide=field.value.trim().slice(0,2000);
+  select.disabled=field.disabled=button.disabled=true;
+  status.textContent='';
+  try{
+   await noteGuideAccountRequest(owner,{['note_guide_'+type]:guide});
+   if(form.isConnected){
+    drafts.set(type,guide);
+    field.value=guide;
+    status.textContent=labels[type]+' instructions saved.';
+   }
+  }catch(err){
+   if(form.isConnected)status.textContent=err.message;
+  }finally{
+   if(form.isConnected)select.disabled=field.disabled=button.disabled=false;
+  }
+ });
 }
-async function noteGuideAccountRequest(owner,guide){
+async function noteGuideAccountRequest(owner,updates){
  const config=await getCloudConfig();
  await ensureCloudSession();
- if(!owner||cloudSession?.user.id!==owner)throw Error('Your account changed. Reopen My note guide.');
- const reading=guide===undefined;
+ if(!owner||cloudSession?.user.id!==owner)throw Error('Your account changed. Reopen Train your AI.');
+ const reading=updates===undefined;
  const r=await fetch(config.supabaseUrl+'/auth/v1/user',{
   method:reading?'GET':'PUT',cache:'no-store',
   headers:{apikey:config.supabaseKey,...cloudHeaders(),'Content-Type':'application/json'},
-  ...(reading?{}:{body:JSON.stringify({data:{note_guide:guide}})}),
+  ...(reading?{}:{body:JSON.stringify({data:updates})}),
   signal:AbortSignal.timeout(15000)
  });
  const user=await r.json();
- if(!r.ok||user.id!==owner)throw Error(reading?'Could not load your guide. Reopen it to retry.':'Could not save your guide. Please retry.');
- if(cloudSession?.user.id!==owner)throw Error('Your account changed. Reopen My note guide.');
+ if(!r.ok||user.id!==owner)throw Error(reading?'Could not load your instructions. Reopen the guide to retry.':'Could not save your instructions. Please retry.');
+ if(cloudSession?.user.id!==owner)throw Error('Your account changed. Reopen Train your AI.');
  return user;
 }
-document.addEventListener('submit',async e=>{
- const form=e.target;
- if(form.id!=='personalNoteGuideForm')return;
- e.preventDefault();
- const owner=cloudSession?.user.id,button=form.querySelector('button'),error=$('#personalNoteGuideError');
- if(button.disabled)return;
- button.disabled=true;
- error.textContent='';
- try{
-  await noteGuideAccountRequest(owner,$('#personalNoteGuide').value.trim().slice(0,2000));
-  if(form.isConnected){close();toast('Your note guide was saved.')}
- }catch(err){if(form.isConnected){error.textContent=err.message;button.disabled=false}}
-});

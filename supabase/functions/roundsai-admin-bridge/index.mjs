@@ -1,4 +1,6 @@
 const owner='ludwingr@yahoo.com';
+const customNoteId=/^custom-[0-9a-f]{32}$/;
+const residentNoteTypes=['progress','admission','icu','consult'];
 const types=['hpi','progress','consult','admission','icu','discharge','summary','presentation','headsup','learning'];
 const response=(d,s=200)=>Response.json(d,{status:s,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
 export function rangeDates(range='7',from,to,now=new Date()){
@@ -22,7 +24,8 @@ export async function handle(request,env,fetcher=fetch){
  try{
  if(input.action==='documents'){
   if(input.operation==='events'){const records=await db('roundsai_admin_documents?id=like.event:*&select=payload&order=updated_at.desc&limit=200');return response({records})}
-  if(typeof input.id!=='string'||! /^(profile:(hpi|progress|consult|admission|icu|discharge|summary|presentation|headsup|learning)|event:[a-f0-9-]{36})$/.test(input.id))throw Error('Invalid document.');
+  if(input.operation==='custom-profiles'){const records=await db('roundsai_admin_documents?id=like.profile:custom-*&select=payload,revision&order=updated_at.desc');return response({records})}
+  if(typeof input.id!=='string'||! /^(profile:(hpi|progress|consult|admission|icu|discharge|summary|presentation|headsup|learning|custom-[0-9a-f]{32})|event:[a-f0-9-]{36})$/.test(input.id))throw Error('Invalid document.');
   if(input.operation==='read'){const rows=await db('roundsai_admin_documents?id=eq.'+encodeURIComponent(input.id)+'&select=payload,revision');return response({record:rows[0]||null})}
   if(input.operation==='write'){if(!input.payload||typeof input.payload!=='object'||Array.isArray(input.payload)||!Number.isSafeInteger(input.revision)||input.revision<0)throw Error('Invalid document revision.');const changed=await db('rpc/roundsai_admin_document_write',{method:'POST',body:JSON.stringify({p_id:input.id,p_payload:input.payload,p_revision:input.revision})});return response({changed})}
   throw Error('Invalid document operation.');
@@ -31,9 +34,10 @@ export async function handle(request,env,fetcher=fetch){
  if(input.action==='analytics'){const dates=rangeDates(input.range,input.from,input.to),users=await db('rpc/roundsai_admin_stats',{method:'POST',body:JSON.stringify({p_start:dates.start,p_end:dates.end})});const ar=await fetcher(url+'/auth/v1/admin/users?page=1&per_page=1000',{headers:{apikey:keyService,Authorization:'Bearer '+keyService}});if(!ar.ok)throw Error('Could not load admin roles');const roles=(await ar.json()).users;for(const u of users){const r=roles.find(r=>r.id===u.id);u.is_owner=u.id==='ff0c5409-e6a2-489b-bbfd-ea2b99a9e35a';u.is_admin=u.is_owner||r?.app_metadata?.roundsai_admin===true}return response({connected:true,users,dates,trackingStartedAt:'2026-11-17T04:00:00Z',definitions:{attempts:'All recorded answers, including repeated questions',distinct_questions:'Different questions answered in the selected range',notes:'Successful note builds recorded after activity tracking was connected'}})}
  if(input.action==='settings'){const settings=await db('roundsai_live_settings?select=*&order=workflow');const releases=await db('roundsai_setting_releases?select=*&order=created_at.desc&limit=100');return response({settings,releases})}
  if(input.action==='publish'||input.action==='rollback'){
-  if(!types.includes(input.workflow)||!Number.isSafeInteger(input.expected)||input.expected<0)throw Error('Invalid configuration revision.');
+  if(!(types.includes(input.workflow)||customNoteId.test(input.workflow))||!Number.isSafeInteger(input.expected)||input.expected<0)throw Error('Invalid configuration revision.');
   let config=input.config;if(input.action==='rollback'){const rows=await db('roundsai_setting_releases?id=eq.'+encodeURIComponent(input.releaseId)+'&workflow=eq.'+input.workflow+'&select=config');if(!rows.length)throw Error('Release not found.');config=rows[0].config}
   if(!config||typeof config.instructions!=='string'||config.instructions.trim().length<20||config.instructions.length>24000||typeof config.example!=='string'||config.example.length>12000||JSON.stringify(config).length>40000)throw Error('Invalid configuration.');
+  if(customNoteId.test(input.workflow)&&(!residentNoteTypes.includes(config.baseType)||typeof config.name!=='string'||!config.name.trim()||config.name.length>80))throw Error('Invalid note template.');
   const d=await db('rpc/roundsai_admin_publish',{method:'POST',body:JSON.stringify({p_workflow:input.workflow,p_config:config,p_expected:input.expected,p_actor:adminUser.email.toLowerCase()})});return response({published:true,...d})
  }
  if(input.action==='questions'){const rows=await db('roundsai_questions?select=*&order=created_at.desc&limit=1000');return response({connected:true,questions:rows.map(qView),limited:rows.length===1000})}
