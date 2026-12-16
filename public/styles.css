@@ -72,3 +72,16 @@ dialog.intake-sheet{padding:26px 25px 23px;border-radius:26px;width:min(440px,ca
 
 button.patient-room{background:none;border:0;padding:0;cursor:pointer}
 button.patient-room:hover,button.patient-room:focus-visible{text-decoration:underline}
+
+#editPersonalNoteGuide {
+  width: 100%;
+  min-height: 48px;
+  margin: 4px 0 12px;
+  background: #e5f6f5;
+  color: #165d60;
+  border-color: #80bfbe;
+  font-size: 16px;
+  font-weight: 650;
+}
+#editPersonalNoteGuide svg { width: 20px; height: 20px; }
+#editPersonalNoteGuide:hover { background: #d3efed; }
